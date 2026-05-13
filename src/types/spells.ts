@@ -4,6 +4,7 @@ import { WikiData } from './wiki';
 export type SpellFileEntry = {
     name: string;
     ENG_name?: string;
+    translator?: string;
     alias?: string[];
     source: string;
     page: number;
@@ -73,28 +74,41 @@ export type SpellFile = {
     spell: SpellFileEntry[];
 };
 
-export type WikiSpellEntry = {
-    name: string;
-    alias: string[];
-    time: { number: number; unit: string; condition?: string }[];
-    range: { type: string; distance?: { type: string; amount?: number } };
-    components: {
-        v?: boolean;
-        s?: boolean;
-        m?: string | { text: string; cost?: number; consume?: boolean | string };
-    };
-    duration: {
+export type SpellFluffImage = {
+    type: string;
+    href: {
         type: string;
-        duration?: { type: string; amount: number; upTo?: boolean };
-        concentration?: boolean;
-        ends?: string[];
-    }[];
-    entries: ParagraphGroup;
-    entriesHigherLevel?: ParagraphGroup;
-    scalingLevelDice?: {
-        label: string;
-        scaling: Record<string, string>;
+        path: string;
     };
+    credit?: string;
+    title?: string;
+    caption?: string;
+};
+
+export type SpellFluffEntry = {
+    ENG_name?: string;
+    name: string;
+    source: string;
+    entries?: ParagraphGroup;
+    images?: SpellFluffImage[];
+};
+
+export type SpellFluffContent = {
+    entries?: ParagraphGroup;
+    images?: SpellFluffImage[];
+};
+
+export type SpellFluffFile = {
+    spellFluff: SpellFluffEntry[];
+};
+
+export type WikiSpellEntry = Partial<SpellFileEntry> & {
+    html?: string;
+};
+
+export type SpellClassEntry = {
+    name: string;
+    source: string;
 };
 
 export type WikiSpellData = WikiData<WikiSpellEntry, 'spell'> & {
@@ -110,4 +124,10 @@ export type WikiSpellData = WikiData<WikiSpellEntry, 'spell'> & {
     conditionImmune?: string[];
     savingThrow?: string[];
     affectsCreatureType?: string[];
+    ritual?: boolean;
+    classes?: SpellClassEntry[];
+    full?: {
+        en?: SpellFluffContent;
+        zh?: SpellFluffContent;
+    };
 };

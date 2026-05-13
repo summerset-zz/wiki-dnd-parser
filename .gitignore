@@ -6,3 +6,12 @@ input/**/*
 temp-repo.zip
 temp-repo/
 temp-repo.zip
+.ace-tool/
+/.codanna
+/.claude
+src/types/CLAUDE.md
+src/CLAUDE.md
+CLAUDE.md
+/plans
+/specs
+/output_page

@@ -24,6 +24,7 @@ export type ItemFileEntry = ItemSharedProps;
 type ItemSharedProps = {
     name: string; // 名称（会被翻译）
     ENG_name?: string; // 英文名称（如果有）
+    translator?: string; // 翻译来源
     source: string; // 信息来源，这里是一本书的ID
     page?: number; // 页码
     baseItem?: string; // 基础物品，例如“急速弯刀(Scimitar of Speed)”的基础物品是弯刀(scimitar)。基础物品位于data/items-base.json，数据需要合并
@@ -124,6 +125,7 @@ type ItemSharedProps = {
     bonusWeapon?: string; // 武器加值
     bonusWeaponAttack?: string; // 攻击骰加值
     bonusWeaponDamage?: string; // 伤害骰加值
+    critThreshold?: string; // 暴击阈值
     // 加值
     bonusSpellAttack?: string;
     bonusSpellSaveDc?: string;
@@ -248,9 +250,13 @@ export type ItemBaseEntires = {
 };
 export type ItemMastery = {
     name: string;
+    ENG_name?: string;
     source: string;
     page: number;
-    freeRules2024: boolean;
+    srd52?: boolean | string;
+    basicRules2024?: boolean;
+    freeRules2024?: boolean;
+    translator?: string;
     entries: ParagraphGroup;
 };
 
@@ -271,13 +277,101 @@ export type ItemFile = {
     itemGroup: ItemGroup[];
 };
 
-// 维基用数据
-export type WikiItemEntry = {
+export type MagicVariantInherits = {
+    source?: string;
+    page?: number;
+    entries?: ParagraphGroup;
+    reprintedAs?: (string | { uid: string; tag?: string })[];
+    [key: string]: any;
+};
+
+export type MagicVariantRequire = {
+    type?: string;
+    weapon?: boolean;
+    weaponCategory?: string;
+    armor?: boolean;
+    sword?: boolean;
+    axe?: boolean;
+    bow?: boolean;
+    crossbow?: boolean;
+    spear?: boolean;
+    polearm?: boolean;
+    dagger?: boolean;
+    rapier?: boolean;
+    club?: boolean;
+    hammer?: boolean;
+    mace?: boolean;
+    staff?: boolean;
+    arrow?: boolean;
+    bolt?: boolean;
+    dmgType?: string;
+    property?: string | string[];
+    name?: string | string[];
+    source?: string;
+    net?: boolean;
+    cellEnergy?: boolean;
+    bulletFirearm?: boolean;
+    [key: string]: any;
+};
+
+export type MagicVariantEntry = {
     name: string;
-    weightNote?: string;
-    entries: ParagraphGroup;
-    additionalEntries?: ParagraphGroup;
-    html: string;
+    ENG_name?: string;
+    type?: string;
+    source?: string;
+    page?: number;
+    entries?: ParagraphGroup;
+    reprintedAs?: (string | { uid: string; tag?: string })[];
+    inherits?: MagicVariantInherits;
+    requires?: MagicVariantRequire[];
+    excludes?: MagicVariantRequire;
+    [key: string]: any;
+};
+
+export type MagicVariantFile = {
+    magicvariant: MagicVariantEntry[];
+};
+
+export type ItemFluffImage = {
+    type: string;
+    href: {
+        type: string;
+        path: string;
+    };
+    credit?: string;
+    title?: string;
+    caption?: string;
+};
+
+export type ItemFluffCopy = {
+    ENG_name?: string;
+    name: string;
+    source?: string;
+};
+
+export type ItemFluffEntry = {
+    ENG_name?: string;
+    name: string;
+    source: string;
+    entries?: ParagraphGroup;
+    images?: ItemFluffImage[];
+    _copy?: ItemFluffCopy;
+};
+
+export type ItemFluffContent = {
+    entries?: ParagraphGroup;
+    images?: ItemFluffImage[];
+};
+
+export type ItemFluffFile = {
+    itemFluff: ItemFluffEntry[];
+};
+
+// 维基用数据
+export type WikiItemEntry = Partial<
+    ItemFileEntry | ItemGroup | MagicVariantEntry
+> & {
+    html?: string;
 };
 
 export type WikiItemData = WikiData<WikiItemEntry, 'item'> & {
@@ -285,24 +379,62 @@ export type WikiItemData = WikiData<WikiItemEntry, 'item'> & {
     value?: number;
     rarity?: string;
     baseItem?: string;
+    items?: string[];
     type?: string;
+    origin?: string;
+    superior?: string;
+    fork?: number;
+    superiorfork?: {
+        origin?: string;
+        superior?: string;
+        fork?: number;
+        inheritsreq?: boolean;
+    };
     subTypes?: string[];
     // 武器类：sword,crossbow,axe,staff,club,spear,dagger,hammer,bow,mace,firearm,polearm,lance,rapier,tattoo
     // 弹药类：arrow,bolt,cellEnergy,bulletFirearm,bulletSling
     // 护甲类：armor
     // 其他： poison,net
     isBaseItem: boolean;
+    full?: {
+        en?: ItemFluffContent;
+        zh?: ItemFluffContent;
+    };
     weapon?: {
-        category: string; // 简易武器（simple）和军用武器（martial）
-        dmgs: string[]; // 由原始数据中的dmg1,dmg2等生成。掷骰公式。
-        dmgType: string; // 伤害类型，S,B,O,P
-        range?: { min: number; max: number }; // 最小射程和最大射程。由原始数据的字符串拆分而来。
+        category?: string; // 简易武器（simple）和军用武器（martial）
+        weaponCategory?: string;
+        dmgs?: string[]; // 由原始数据中的dmg1,dmg2等生成。掷骰公式。
+        dmg1?: string;
+        dmg2?: string;
+        dmgType?: string; // 伤害类型，S,B,O,P
+        range?: { min: number; max: number } | string; // 最小射程和最大射程（解析后或原始字符串）。
         reload?: number; // 弹仓大小。出现于枪械武器。
         ammoType?: string; // 使用的弹药类型
+        property?: (string | { uid: string; note?: string })[];
+        mastery?: string[];
+        packContents?: ItemListEntry[];
+        firearm?: boolean;
+        sword?: boolean;
+        rapier?: boolean;
+        crossbow?: boolean;
+        axe?: boolean;
+        staff?: boolean;
+        club?: boolean;
+        spear?: boolean;
+        dagger?: boolean;
+        hammer?: boolean;
+        bow?: boolean;
+        mace?: boolean;
+        polearm?: boolean;
+        lance?: boolean;
+        bonusWeapon?: string; // 武器加值
+        critThreshold?: string; // 暴击阈值
     };
     armor?: {
         ac?: number; // 护甲等级。如原始无数据则为0。
-        maxDexterty?: boolean; // 穿戴此护甲时，从敏捷获得的AC不受+2的限制。唯一一个原始数据是null，判断时务必注意“为null时输出true”
+        dexterityMax?: null;
+        strength?: string | null;
+        stealth?: boolean;
     };
     charge?: {
         max?: number; // 最大充能数
@@ -353,4 +485,17 @@ export type WikiItemTypeEntry = {
 
 export type WikiItemTypeData = WikiData<WikiItemTypeEntry, 'itemType'> & {
     abbreviation: string;
+    baseItemList?: string[];
+};
+
+export type WikiItemMasteryEntry = {
+    name: string;
+    entries: ParagraphGroup;
+    html: string;
+};
+
+export type WikiItemMasteryData = WikiData<WikiItemMasteryEntry, 'itemMastery'> & {
+    srd52?: boolean | string;
+    basicRules2024?: boolean;
+    freeRules2024?: boolean;
 };

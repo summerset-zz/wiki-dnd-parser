@@ -14,16 +14,38 @@ import {
     ItemBaseFile,
     ItemFile,
     ItemFileEntry,
+    ItemFluffContent,
+    ItemFluffEntry,
+    ItemFluffFile,
+    ItemGroup,
+    ItemMastery,
+    MagicVariantEntry,
+    MagicVariantFile,
     ItemProperty,
     ItemType,
     WikiItemData,
+    WikiItemMasteryData,
     WikiItemPropertyData,
     WikiItemTypeData,
 } from './types/items';
 import { parseContent } from './contentGen.js';
 import { mwUtil } from './config.js';
+import {
+    buildGroupedBlock,
+    classifyI18nKeys,
+    i18nKeyRules,
+    splitRecordByI18n,
+} from './i18n.js';
 import * as XSLX from 'xlsx';
-import { SpellFile, SpellFileEntry, WikiSpellData } from './types/spells';
+import {
+    SpellClassEntry,
+    SpellFile,
+    SpellFileEntry,
+    SpellFluffContent,
+    SpellFluffEntry,
+    SpellFluffFile,
+    WikiSpellData,
+} from './types/spells';
 
 export const createOutputFolders = async () => {
     // delete ./output folder and all files
@@ -54,6 +76,76 @@ export const escapeId = (id: string): string => {
     return output;
 };
 
+/**
+ * 从 reprintedAs 提取来源信息，用于 allSources
+ */
+export const parseReprintedAsSources = (
+    reprintedAs?: (string | { uid: string; tag?: string })[]
+): { source: string; page: number }[] => {
+    if (!reprintedAs) return [];
+    return reprintedAs.map(entry => {
+        const str = typeof entry === 'string' ? entry : entry.uid;
+        const source = str.split('|').pop() || '';
+        return { source, page: 0 };
+    });
+};
+
+/**
+ * 标准化 reprintedAs 为字符串数组
+ */
+export const normalizeReprintedAs = (
+    reprintedAs?: (string | { uid: string; tag?: string })[]
+): string[] => {
+    if (!reprintedAs) return [];
+    return reprintedAs.map(entry =>
+        typeof entry === 'string' ? entry : entry.uid
+    );
+};
+
+const applyWeaponDerived = (
+    block: Record<string, any> | undefined,
+    item: ItemFileEntry
+) => {
+    if (!block) return;
+    if (item.weaponCategory && block.category === undefined) {
+        block.category = item.weaponCategory;
+    }
+    const dmgs = [item.dmg1, item.dmg2].filter(d => d !== undefined) as string[];
+    if (dmgs.length > 0 && block.dmgs === undefined) {
+        block.dmgs = dmgs;
+    }
+    if (item.range && block.range === undefined) {
+        const [min, max] = item.range.split('/');
+        block.range = { min: Number(min), max: Number(max) };
+    }
+};
+
+const extractTranslator = (
+    common: Record<string, any>,
+    enOut: Record<string, any>,
+    zhOut: Record<string, any>,
+    zhRaw?: { translator?: string } | null,
+    enRaw?: { translator?: string } | null
+): string | undefined => {
+    const candidates = [
+        common.translator,
+        zhOut.translator,
+        enOut.translator,
+        zhRaw?.translator,
+        enRaw?.translator,
+    ];
+    delete common.translator;
+    delete zhOut.translator;
+    delete enOut.translator;
+
+    for (const candidate of candidates) {
+        if (typeof candidate === 'string' && candidate.trim() !== '') {
+            return candidate.trim();
+        }
+    }
+    return undefined;
+};
+
 class Logger {
     logs: {
         source: string;
@@ -73,20 +165,86 @@ class Logger {
 }
 export const logger = new Logger();
 
+class ItemFluffMgr {
+    map: { zh: Map<string, ItemFluffEntry>; en: Map<string, ItemFluffEntry> } = {
+        zh: new Map(),
+        en: new Map(),
+    };
+
+    private getEntryId(
+        entry: { ENG_name?: string; name: string; source?: string },
+        fallbackSource?: string
+    ): string | undefined {
+        const source = entry.source || fallbackSource;
+        if (!source) return undefined;
+        const name = entry.ENG_name ? entry.ENG_name.trim() : entry.name.trim();
+        return `${name}|${source}`;
+    }
+
+    loadData(zh: ItemFluffFile | null, en: ItemFluffFile | null) {
+        for (const item of en?.itemFluff || []) {
+            const id = this.getEntryId(item);
+            if (id) this.map.en.set(id, item);
+        }
+        for (const item of zh?.itemFluff || []) {
+            const id = this.getEntryId(item);
+            if (id) this.map.zh.set(id, item);
+        }
+    }
+
+    private resolveEntry(
+        lang: 'zh' | 'en',
+        id: string,
+        visited: Set<string> = new Set()
+    ): ItemFluffEntry | undefined {
+        if (visited.has(id)) return undefined;
+        visited.add(id);
+        const entry = this.map[lang].get(id);
+        if (!entry) return undefined;
+        if (entry.entries || entry.images) return entry;
+        if (entry._copy) {
+            const copyId = this.getEntryId(entry._copy, entry.source);
+            if (!copyId) return entry;
+            return this.resolveEntry(lang, copyId, visited) || entry;
+        }
+        return entry;
+    }
+
+    private toContent(lang: 'zh' | 'en', id: string): ItemFluffContent | undefined {
+        const entry = this.resolveEntry(lang, id);
+        if (!entry) return undefined;
+        const { entries, images } = entry;
+        if (!entries && !images) return undefined;
+        return { entries, images };
+    }
+
+    getFull(id: string): { en?: ItemFluffContent; zh?: ItemFluffContent } | undefined {
+        const fullEn = this.toContent('en', id);
+        const fullZh = this.toContent('zh', id);
+        if (!fullEn && !fullZh) return undefined;
+        return {
+            en: fullEn,
+            zh: fullZh,
+        };
+    }
+}
+
+export const itemFluffMgr = new ItemFluffMgr();
+
 type I18nEntry =
     | {
-          lang: 'en';
-          id: string;
-          name_en: string;
-          source: string;
-      }
+        lang: 'en';
+        id: string;
+        name_en: string;
+        source: string;
+    }
     | {
-          lang: 'zh';
-          id: string;
-          name_en: string;
-          name_zh: string;
-          source: string;
-      };
+        lang: 'zh';
+        id: string;
+        name_en: string;
+        name_zh: string;
+        source: string;
+    };
 
 type I18nJoinedEntry = {
     id: string;
@@ -97,11 +255,11 @@ type I18nJoinedEntry = {
 };
 
 class IdMgr {
-    dataset: any;
+    dataset: Record<string, any> = {};
 
     workBook: XSLX.WorkBook = XSLX.utils.book_new();
 
-    constructor() {}
+    constructor() { }
 
     static matchArrays(a: string[], b: string[]): boolean {
         return a.some(itemA => b.includes(itemA));
@@ -210,11 +368,11 @@ class BookMgr implements DataMgr<BookFileEntry> {
         zh: BookFile | null;
         en: BookFile | null;
     } = {
-        zh: null,
-        en: null,
-    };
+            zh: null,
+            en: null,
+        };
     db: Map<string, WikiBookData> = new Map();
-    constructor() {}
+    constructor() { }
     getId(book: BookFileEntry): string {
         return book.id;
     }
@@ -313,12 +471,13 @@ class FeatMgr implements DataMgr<FeatFileEntry> {
         zh: FeatFile | null;
         en: FeatFile | null;
     } = {
-        zh: null,
-        en: null,
-    };
+            zh: null,
+            en: null,
+        };
     db: Map<string, WikiFeatData> = new Map();
+    reprintMap: Map<string, string[]> = new Map(); // target -> sources
 
-    constructor() {}
+    constructor() { }
     getId(feat: FeatFileEntry): string {
         return `${feat.name}|${feat.source}`;
     }
@@ -337,12 +496,30 @@ class FeatMgr implements DataMgr<FeatFileEntry> {
             }
         );
 
+        // 第一遍：建立 reprintMap
+        for (const enFeat of en.feat) {
+            const id = this.getId(enFeat);
+            const reprintedAs = normalizeReprintedAs(enFeat.reprintedAs);
+            for (const target of reprintedAs) {
+                if (!this.reprintMap.has(target)) {
+                    this.reprintMap.set(target, []);
+                }
+                this.reprintMap.get(target)!.push(id);
+            }
+        }
+
+        // 第二遍：生成数据
         for (const enFeat of en.feat) {
             const id = this.getId(enFeat);
             const zhFeat = zh.feat.find(f => this.getId(f) === id);
             if (!zhFeat) {
                 logger.log('FeatMgr', `未找到中文版本的特性：${enFeat.name} (${id})`);
             }
+
+            // 收集所有相关版本
+            const relatedVersions = new Set<string>();
+            normalizeReprintedAs(enFeat.reprintedAs).forEach(t => relatedVersions.add(t));
+            this.reprintMap.get(id)?.forEach(s => relatedVersions.add(s));
 
             const featData: WikiFeatData = {
                 dataType: 'feat',
@@ -364,14 +541,16 @@ class FeatMgr implements DataMgr<FeatFileEntry> {
                     if (enFeat.additionalSources) {
                         sources.push(...enFeat.additionalSources);
                     }
+                    sources.push(...parseReprintedAsSources(enFeat.reprintedAs));
                     return sources;
                 })(),
+                relatedVersions: relatedVersions.size > 0 ? [...relatedVersions] : undefined,
                 zh: zhFeat
                     ? {
-                          name: zhFeat.name,
-                          entries: zhFeat.entries,
-                          html: parseContent(zhFeat.entries),
-                      }
+                        name: zhFeat.name,
+                        entries: zhFeat.entries,
+                        html: parseContent(zhFeat.entries),
+                    }
                     : null,
                 en: {
                     name: enFeat.name,
@@ -384,6 +563,7 @@ class FeatMgr implements DataMgr<FeatFileEntry> {
         }
         // add orphan zh feats to idMgr
     }
+
 
     async generateFiles() {
         const outputPath = './output/collection/featCollection.json';
@@ -402,11 +582,11 @@ class ItemPropertyMgr implements DataMgr<ItemProperty> {
         zh: ItemProperty[] | null;
         en: ItemProperty[] | null;
     } = {
-        zh: null,
-        en: null,
-    };
+            zh: null,
+            en: null,
+        };
     db: Map<string, WikiItemPropertyData> = new Map();
-    constructor() {}
+    constructor() { }
     getId(item: ItemProperty) {
         return `${item.abbreviation.trim()}|${item.source}`;
     }
@@ -473,10 +653,10 @@ class ItemPropertyMgr implements DataMgr<ItemProperty> {
                 },
                 zh: zhProperty
                     ? {
-                          entries: zhProperty.entries || [],
-                          name: getPropertyName(zhProperty),
-                          html: parseContent(zhProperty.entries || []),
-                      }
+                        entries: zhProperty.entries || [],
+                        name: getPropertyName(zhProperty),
+                        html: parseContent(zhProperty.entries || []),
+                    }
                     : null,
                 en: {
                     entries: enProperty.entries || [],
@@ -506,7 +686,7 @@ class ItemTypeMgr implements DataMgr<ItemType> {
         en: null,
     };
     db: Map<string, WikiItemTypeData> = new Map();
-    constructor() {}
+    constructor() { }
     getId(item: ItemType) {
         if (typeof item.source !== 'string') {
             console.warn(`unexpected itemType source type: ${typeof item.source}`, item.source);
@@ -550,10 +730,10 @@ class ItemTypeMgr implements DataMgr<ItemType> {
                 },
                 zh: zhType
                     ? {
-                          name: zhType.name,
-                          entries: zhType.entries || [],
-                          html: parseContent(zhType.entries || []),
-                      }
+                        name: zhType.name,
+                        entries: zhType.entries || [],
+                        html: parseContent(zhType.entries || []),
+                    }
                     : null,
                 en: {
                     name: enType.name,
@@ -582,16 +762,101 @@ class ItemTypeMgr implements DataMgr<ItemType> {
 }
 export const itemTypeMgr = new ItemTypeMgr();
 
+class ItemMasteryMgr implements DataMgr<ItemMastery> {
+    raw: {
+        zh: ItemMastery[];
+        en: ItemMastery[];
+    } = {
+            zh: [],
+            en: [],
+        };
+    db: Map<string, WikiItemMasteryData> = new Map();
+    constructor() { }
+    getId(item: ItemMastery) {
+        const name = item.ENG_name ? item.ENG_name.trim() : item.name.trim();
+        return `${name}|${item.source}`;
+    }
+    loadData(zh: ItemBaseFile, en: ItemBaseFile) {
+        this.raw.zh = zh.itemMastery || [];
+        this.raw.en = en.itemMastery || [];
+        this.db.clear();
+
+        idMgr.compare(
+            'itemMastery',
+            { en: this.raw.en, zh: this.raw.zh },
+            {
+                getId: item => this.getId(item!),
+                getEnTitle: item => item.name,
+                getZhTitle: item => item.name,
+            }
+        );
+
+        const zhMap = new Map<string, ItemMastery>();
+        for (const item of this.raw.zh) {
+            zhMap.set(this.getId(item), item);
+        }
+
+        for (const enMastery of this.raw.en) {
+            const id = this.getId(enMastery);
+            const zhMastery = zhMap.get(id);
+            if (!zhMastery) {
+                logger.log('ItemMasteryMgr', `未找到中文武器精通词条：${enMastery.name} (${id})`);
+            }
+
+            const masteryData: WikiItemMasteryData = {
+                dataType: 'itemMastery',
+                uid: `itemMastery_${id}`,
+                id: id,
+                mainSource: {
+                    source: enMastery.source,
+                    page: enMastery.page || 0,
+                },
+                allSources: [],
+                displayName: {
+                    zh: zhMastery ? zhMastery.name : null,
+                    en: enMastery.name,
+                },
+                zh: zhMastery
+                    ? {
+                        name: zhMastery.name,
+                        entries: zhMastery.entries || [],
+                        html: parseContent(zhMastery.entries || []),
+                    }
+                    : null,
+                en: {
+                    name: enMastery.name,
+                    entries: enMastery.entries || [],
+                    html: parseContent(enMastery.entries || []),
+                },
+                srd52: enMastery.srd52,
+                basicRules2024: enMastery.basicRules2024,
+                freeRules2024: enMastery.freeRules2024,
+            };
+
+            this.db.set(id, masteryData);
+        }
+    }
+    async generateFiles() {
+        const outputPath = './output/collection/itemMasteryCollection.json';
+        const output = {
+            type: 'itemMasteryCollection',
+            data: Array.from(this.db.values()),
+        };
+        await fs.writeFile(outputPath, JSON.stringify(output, null, 2), 'utf-8');
+    }
+}
+export const itemMasteryMgr = new ItemMasteryMgr();
+
 class BaseItemMgr implements DataMgr<ItemFileEntry> {
     raw: {
         zh: ItemBaseFile | null;
         en: ItemBaseFile | null;
     } = {
-        zh: null,
-        en: null,
-    };
+            zh: null,
+            en: null,
+        };
     db: Map<string, WikiItemData> = new Map();
-    constructor() {}
+    constructor() { }
     getId(item: ItemFileEntry): string {
         if (item.ENG_name) {
             return `${item.ENG_name.trim()}|${item.source}`;
@@ -689,8 +954,10 @@ class BaseItemMgr implements DataMgr<ItemFileEntry> {
         if (item.additionalSources) {
             sources.push(...item.additionalSources);
         }
+        sources.push(...parseReprintedAsSources(item.reprintedAs));
         return sources;
     }
+    reprintMap: Map<string, string[]> = new Map(); // target -> sources
     loadData(zh: ItemBaseFile, en: ItemBaseFile) {
         this.raw.zh = zh;
         this.raw.en = en;
@@ -706,20 +973,170 @@ class BaseItemMgr implements DataMgr<ItemFileEntry> {
             }
         );
 
+        // 第一遍：建立 reprintMap
+        for (const enItem of en.baseitem) {
+            const id = this.getId(enItem);
+            const reprintedAs = normalizeReprintedAs(enItem.reprintedAs);
+            for (const target of reprintedAs) {
+                if (!this.reprintMap.has(target)) {
+                    this.reprintMap.set(target, []);
+                }
+                this.reprintMap.get(target)!.push(id);
+            }
+        }
+
+        const itemMap = new Map<string, ItemFileEntry>();
+        for (const enItem of en.baseitem) {
+            itemMap.set(this.getId(enItem), enItem);
+        }
+        const zhMap = new Map<string, ItemFileEntry>();
+        for (const zhItem of zh.baseitem) {
+            zhMap.set(this.getId(zhItem), zhItem);
+        }
+        const allIds = new Set<string>([
+            ...itemMap.keys(),
+            ...zhMap.keys(),
+        ]);
+        const pairs = [...allIds].map(id => ({
+            en: itemMap.get(id) || null,
+            zh: zhMap.get(id) || null,
+        }));
+        const keySets = classifyI18nKeys(pairs, i18nKeyRules);
+
+        const collectRelatedIds = (startId: string): string[] => {
+            const visited = new Set<string>();
+            const stack = [startId];
+            while (stack.length > 0) {
+                const currentId = stack.pop()!;
+                if (visited.has(currentId)) continue;
+                visited.add(currentId);
+
+                const current = itemMap.get(currentId);
+                if (current) {
+                    for (const nextId of normalizeReprintedAs(current.reprintedAs)) {
+                        if (!visited.has(nextId)) stack.push(nextId);
+                    }
+                }
+                for (const nextId of this.reprintMap.get(currentId) || []) {
+                    if (!visited.has(nextId)) stack.push(nextId);
+                }
+            }
+            return [...visited];
+        };
+
+        const buildAllSources = (ids: string[]) => {
+            const sources: { source: string; page: number }[] = [];
+            const seen = new Set<string>();
+            const addSource = (source: string, page: number) => {
+                if (!source) return;
+                const key = `${source}|${page}`;
+                if (seen.has(key)) return;
+                seen.add(key);
+                sources.push({ source, page });
+            };
+
+            for (const relatedId of ids) {
+                const relatedItem = itemMap.get(relatedId);
+                if (!relatedItem) {
+                    const fallbackSource = relatedId.split('|').pop();
+                    if (fallbackSource) addSource(fallbackSource, 0);
+                    continue;
+                }
+                for (const extra of BaseItemMgr.getItemSources(relatedItem)) {
+                    addSource(extra.source, extra.page);
+                }
+            }
+            return sources;
+        };
+
+        // 第二遍：生成数据
         for (const enItem of en.baseitem) {
             const id = this.getId(enItem);
             const zhItem = zh.baseitem.find(i => this.getId(i) === id);
             if (!zhItem) {
                 logger.log('BaseItemMgr', `未找到中文版本的物品：${enItem.name} (${id})`);
             }
+
+            // 收集所有相关版本
+            const relatedVersions = new Set<string>();
+            normalizeReprintedAs(enItem.reprintedAs).forEach(t => relatedVersions.add(t));
+            this.reprintMap.get(id)?.forEach(s => relatedVersions.add(s));
+
+            const allSources = buildAllSources(collectRelatedIds(id));
+
+            const split = splitRecordByI18n(enItem, zhItem, keySets, {
+                emptyZhValue: '',
+                skipKeys: [...i18nKeyRules.weaponKeys, ...i18nKeyRules.armorKeys],
+            });
+            const weaponGroup = buildGroupedBlock(
+                enItem,
+                zhItem,
+                i18nKeyRules.weaponKeys,
+                keySets.localizedKeys,
+                ''
+            );
+            const armorGroup = buildGroupedBlock(
+                enItem,
+                zhItem,
+                i18nKeyRules.armorKeys,
+                keySets.localizedKeys,
+                ''
+            );
+
+            const common = { ...split.common };
+            if (weaponGroup.common) {
+                applyWeaponDerived(weaponGroup.common, enItem);
+                common.weapon = weaponGroup.common;
+            }
+            if (armorGroup.common) {
+                common.armor = armorGroup.common;
+            }
+
+            const enOut = { ...split.en };
+            if (weaponGroup.en) {
+                applyWeaponDerived(weaponGroup.en, enItem);
+                enOut.weapon = weaponGroup.en;
+            }
+            if (armorGroup.en) {
+                enOut.armor = armorGroup.en;
+            }
+            const zhOut = { ...split.zh };
+            if (weaponGroup.zh) {
+                applyWeaponDerived(weaponGroup.zh, enItem);
+                zhOut.weapon = weaponGroup.zh;
+            }
+            if (armorGroup.zh) {
+                zhOut.armor = armorGroup.zh;
+            }
+
+            const enEntries = enOut.entries ?? [];
+            if (Array.isArray(enEntries)) {
+                enOut.html = parseContent(enEntries);
+            } else if (enEntries === '') {
+                enOut.html = '';
+            }
+            const zhEntries = zhOut.entries;
+            if (Array.isArray(zhEntries)) {
+                zhOut.html = parseContent(zhEntries);
+            } else if (zhEntries === '') {
+                zhOut.html = '';
+            }
+            const translator = extractTranslator(
+                common,
+                enOut,
+                zhOut,
+                zhItem as { translator?: string } | undefined,
+                enItem as { translator?: string } | undefined
+            );
+
             const itemData: WikiItemData = {
                 dataType: 'item',
                 uid: `item_${id}`,
                 id: id,
-                weight: enItem.weight,
-                value: enItem.value || undefined,
-                rarity: enItem.rarity,
+                ...common,
+                translator,
                 isBaseItem: true,
+                full: itemFluffMgr.getFull(id),
                 displayName: {
                     zh: (() => {
                         if (!zhItem) return null;
@@ -732,45 +1149,16 @@ class BaseItemMgr implements DataMgr<ItemFileEntry> {
                     source: enItem.source,
                     page: enItem.page || 0,
                 },
-                allSources: BaseItemMgr.getItemSources(enItem),
-                zh: zhItem
-                    ? {
-                          name: zhItem.name,
-                          entries: zhItem.entries || [],
-                          html: parseContent(zhItem.entries || []),
-                      }
-                    : null,
-                en: {
-                    name: enItem.name,
-                    entries: enItem.entries || [],
-                    html: parseContent(enItem.entries || []),
-                },
-                weapon: enItem.weapon
-                    ? {
-                          category: enItem.weaponCategory!,
-                          dmgs: [enItem.dmg1, enItem.dmg2].filter(d => d !== undefined) || [],
-                          dmgType: enItem.dmgType!,
-                          range: (() => {
-                              if (!enItem.range) return undefined;
-                              const [min, max] = enItem.range?.split('/');
-                              return { min: Number(min), max: Number(max) };
-                          })(),
-                          reload: enItem.reload,
-                          ammoType: enItem.ammoType,
-                      }
-                    : undefined,
-                armor: enItem.armor
-                    ? {
-                          ac: enItem.ac,
-                          maxDexterty: enItem.dexterityMax === null ? true : false,
-                      }
-                    : undefined,
+                allSources,
+                relatedVersions: relatedVersions.size > 0 ? [...relatedVersions] : undefined,
+                zh: Object.keys(zhOut).length > 0 ? zhOut : null,
+                en: enOut,
                 charge: enItem.charges
                     ? {
-                          max: enItem.charges,
-                          rechargeAt: enItem.recharge,
-                          rechargeAmount: enItem.rechargeAmount,
-                      }
+                        max: enItem.charges,
+                        rechargeAt: enItem.recharge,
+                        rechargeAmount: enItem.rechargeAmount,
+                    }
                     : undefined,
                 bonus: {
                     weapon: Number(enItem.bonusWeapon) || undefined,
@@ -793,7 +1181,15 @@ class BaseItemMgr implements DataMgr<ItemFileEntry> {
 
         // for each item in the db, write a file.
         for (const [id, itemData] of this.db) {
-            const filePath = path.join(outputDir, `${escapeId(id)}.json`);
+            const sourceId = itemData.mainSource.source;
+            const sourceDir = path.join(outputDir, sourceId);
+            await fs.mkdir(sourceDir, { recursive: true });
+
+            const baseName = mwUtil.getMwTitle(
+                itemData.displayName.en || itemData.displayName.zh || id
+            );
+            const fileName = `item_1_${sourceId}_1_${baseName}.json`;
+            const filePath = path.join(sourceDir, fileName);
             await fs.writeFile(filePath, JSON.stringify(itemData, null, 2), 'utf-8');
             //     console.log(`已生成物品文件：${ filePath } `);
         }
@@ -805,11 +1201,13 @@ class ItemMgr implements DataMgr<ItemFileEntry> {
         zh: ItemFile | null;
         en: ItemFile | null;
     } = {
-        zh: null,
-        en: null,
-    };
+            zh: null,
+            en: null,
+        };
     db: Map<string, WikiItemData> = new Map();
     baseItems: BaseItemMgr;
+    reprintMap: Map<string, string[]> = new Map(); // target -> sources
+
     constructor(baseItems: BaseItemMgr) {
         this.baseItems = baseItems;
     }
@@ -825,9 +1223,12 @@ class ItemMgr implements DataMgr<ItemFileEntry> {
         this.raw.en = en;
         this.db.clear();
 
+        const enItems = [...(en.item || []), ...(en.itemGroup || [])];
+        const zhItems = [...(zh.item || []), ...(zh.itemGroup || [])];
+
         idMgr.compare(
             'item',
-            { en: en.item, zh: zh.item },
+            { en: enItems, zh: zhItems },
             {
                 getId: item => this.getId(item!),
                 getEnTitle: item => item.name,
@@ -835,36 +1236,170 @@ class ItemMgr implements DataMgr<ItemFileEntry> {
             }
         );
 
-        for (const enItem of en.item) {
+        // 第一遍：建立 reprintMap
+        for (const enItem of enItems) {
+            const id = this.getId(enItem);
+            const reprintedAs = normalizeReprintedAs(enItem.reprintedAs);
+            for (const target of reprintedAs) {
+                if (!this.reprintMap.has(target)) {
+                    this.reprintMap.set(target, []);
+                }
+                this.reprintMap.get(target)!.push(id);
+            }
+        }
+
+        const itemMap = new Map<string, ItemFileEntry | ItemGroup>();
+        for (const enItem of enItems) {
+            itemMap.set(this.getId(enItem), enItem);
+        }
+        const zhMap = new Map<string, ItemFileEntry | ItemGroup>();
+        for (const zhItem of zhItems) {
+            zhMap.set(this.getId(zhItem), zhItem);
+        }
+        const allIds = new Set<string>([
+            ...itemMap.keys(),
+            ...zhMap.keys(),
+        ]);
+        const pairs = [...allIds].map(id => ({
+            en: itemMap.get(id) || null,
+            zh: zhMap.get(id) || null,
+        }));
+        const keySets = classifyI18nKeys(pairs, i18nKeyRules);
+
+        const collectRelatedIds = (startId: string): string[] => {
+            const visited = new Set<string>();
+            const stack = [startId];
+            while (stack.length > 0) {
+                const currentId = stack.pop()!;
+                if (visited.has(currentId)) continue;
+                visited.add(currentId);
+
+                const current = itemMap.get(currentId);
+                if (current) {
+                    for (const nextId of normalizeReprintedAs(current.reprintedAs)) {
+                        if (!visited.has(nextId)) stack.push(nextId);
+                    }
+                }
+                for (const nextId of this.reprintMap.get(currentId) || []) {
+                    if (!visited.has(nextId)) stack.push(nextId);
+                }
+            }
+            return [...visited];
+        };
+
+        const buildAllSources = (ids: string[]) => {
+            const sources: { source: string; page: number }[] = [];
+            const seen = new Set<string>();
+            const addSource = (source: string, page: number) => {
+                if (!source) return;
+                const key = `${source}|${page}`;
+                if (seen.has(key)) return;
+                seen.add(key);
+                sources.push({ source, page });
+            };
+
+            for (const relatedId of ids) {
+                const relatedItem = itemMap.get(relatedId);
+                if (!relatedItem) {
+                    const fallbackSource = relatedId.split('|').pop();
+                    if (fallbackSource) addSource(fallbackSource, 0);
+                    continue;
+                }
+                for (const extra of BaseItemMgr.getItemSources(relatedItem)) {
+                    addSource(extra.source, extra.page);
+                }
+            }
+            return sources;
+        };
+
+        // 第二遍：生成数据
+        for (const enItem of enItems) {
             const id = this.getId(enItem);
 
-            const zhItem = zh.item.find(i => this.getId(i) === id);
+            const zhItem = zhItems.find(i => this.getId(i) === id);
             if (!zhItem) {
                 logger.log('ItemMgr', `${id}: 未找到中文版本的物品：${enItem.name} `);
             }
-            let baseItem: ItemFileEntry | undefined;
-            if (enItem.baseItem?.includes('|')) {
-                const [baseId, source] = enItem.baseItem.split('|').map(s => s.trim());
-                baseItem = this.baseItems.raw.en?.baseitem.find(
-                    i =>
-                        i.name.toLowerCase() === baseId.toLowerCase() &&
-                        i.source.toLowerCase() === source.toLowerCase()
-                );
-            } else {
-                baseItem = this.baseItems.raw.en?.baseitem.find(
-                    i => i.name.toLowerCase() === enItem.baseItem?.toLowerCase()
-                );
+            // 收集所有相关版本
+            const relatedVersions = new Set<string>();
+            normalizeReprintedAs(enItem.reprintedAs).forEach(t => relatedVersions.add(t));
+            this.reprintMap.get(id)?.forEach(s => relatedVersions.add(s));
+
+            const allSources = buildAllSources(collectRelatedIds(id));
+
+            const split = splitRecordByI18n(enItem, zhItem, keySets, {
+                emptyZhValue: '',
+                skipKeys: [...i18nKeyRules.weaponKeys, ...i18nKeyRules.armorKeys],
+            });
+            const weaponGroup = buildGroupedBlock(
+                enItem,
+                zhItem,
+                i18nKeyRules.weaponKeys,
+                keySets.localizedKeys,
+                ''
+            );
+            const armorGroup = buildGroupedBlock(
+                enItem,
+                zhItem,
+                i18nKeyRules.armorKeys,
+                keySets.localizedKeys,
+                ''
+            );
+
+            const common = { ...split.common };
+            if (weaponGroup.common) {
+                applyWeaponDerived(weaponGroup.common, enItem);
+                common.weapon = weaponGroup.common;
             }
+            if (armorGroup.common) {
+                common.armor = armorGroup.common;
+            }
+
+            const enOut = { ...split.en };
+            if (weaponGroup.en) {
+                applyWeaponDerived(weaponGroup.en, enItem);
+                enOut.weapon = weaponGroup.en;
+            }
+            if (armorGroup.en) {
+                enOut.armor = armorGroup.en;
+            }
+            const zhOut = { ...split.zh };
+            if (weaponGroup.zh) {
+                applyWeaponDerived(weaponGroup.zh, enItem);
+                zhOut.weapon = weaponGroup.zh;
+            }
+            if (armorGroup.zh) {
+                zhOut.armor = armorGroup.zh;
+            }
+
+            const enEntries = enOut.entries ?? [];
+            if (Array.isArray(enEntries)) {
+                enOut.html = parseContent(enEntries);
+            } else if (enEntries === '') {
+                enOut.html = '';
+            }
+            const zhEntries = zhOut.entries;
+            if (Array.isArray(zhEntries)) {
+                zhOut.html = parseContent(zhEntries);
+            } else if (zhEntries === '') {
+                zhOut.html = '';
+            }
+            const translator = extractTranslator(
+                common,
+                enOut,
+                zhOut,
+                zhItem as { translator?: string } | undefined,
+                enItem as { translator?: string } | undefined
+            );
 
             const itemData: WikiItemData = {
                 dataType: 'item',
                 uid: `item_${id} `,
                 id: id,
-                weight: enItem.weight,
-                value: enItem.value || undefined,
-                rarity: enItem.rarity,
+                ...common,
+                translator,
                 isBaseItem: false,
-                baseItem: enItem.baseItem || '',
+                full: itemFluffMgr.getFull(id),
                 displayName: {
                     zh: (() => {
                         if (!zhItem) return null;
@@ -877,47 +1412,17 @@ class ItemMgr implements DataMgr<ItemFileEntry> {
                     source: enItem.source,
                     page: enItem.page || 0,
                 },
-                allSources: BaseItemMgr.getItemSources(enItem),
+                allSources,
+                relatedVersions: relatedVersions.size > 0 ? [...relatedVersions] : undefined,
+                zh: Object.keys(zhOut).length > 0 ? zhOut : null,
+                en: enOut,
 
-                zh: zhItem
-                    ? {
-                          name: zhItem.name,
-                          entries: zhItem.entries || [],
-                          html: parseContent(zhItem.entries || []),
-                      }
-                    : null,
-                en: {
-                    name: enItem.name,
-                    entries: enItem.entries || [],
-                    html: parseContent(enItem.entries || []),
-                },
-
-                weapon: enItem.weapon
-                    ? {
-                          category: enItem.weaponCategory!,
-                          dmgs: [enItem.dmg1, enItem.dmg2].filter(d => d !== undefined) || [],
-                          dmgType: enItem.dmgType!,
-                          range: (() => {
-                              if (!enItem.range) return undefined;
-                              const [min, max] = enItem.range?.split('/');
-                              return { min: Number(min), max: Number(max) };
-                          })(),
-                          reload: enItem.reload,
-                          ammoType: enItem.ammoType,
-                      }
-                    : undefined,
-                armor: enItem.armor
-                    ? {
-                          ac: enItem.ac,
-                          maxDexterty: enItem.dexterityMax === null ? true : false,
-                      }
-                    : undefined,
                 charge: enItem.charges
                     ? {
-                          max: enItem.charges,
-                          rechargeAt: enItem.recharge,
-                          rechargeAmount: enItem.rechargeAmount,
-                      }
+                        max: enItem.charges,
+                        rechargeAt: enItem.recharge,
+                        rechargeAmount: enItem.rechargeAmount,
+                    }
                     : undefined,
                 bonus: {
                     weapon: Number(enItem.bonusWeapon) || undefined,
@@ -939,23 +1444,324 @@ class ItemMgr implements DataMgr<ItemFileEntry> {
         const outputDir = './output/item';
 
         for (const [id, itemData] of this.db) {
-            const filePath = path.join(outputDir, `${escapeId(id)}.json`);
+            const sourceId = itemData.mainSource.source;
+            const sourceDir = path.join(outputDir, sourceId);
+            await fs.mkdir(sourceDir, { recursive: true });
+
+            const baseName = mwUtil.getMwTitle(
+                itemData.displayName.en || itemData.displayName.zh || id
+            );
+            const fileName = `item_1_${sourceId}_1_${baseName}.json`;
+            const filePath = path.join(sourceDir, fileName);
             await fs.writeFile(filePath, JSON.stringify(itemData, null, 2), 'utf-8');
         }
     }
 }
 export const itemMgr = new ItemMgr(baseItemMgr);
 
+class MagicVariantMgr implements DataMgr<MagicVariantEntry> {
+    raw: {
+        zh: MagicVariantEntry[];
+        en: MagicVariantEntry[];
+    } = {
+            zh: [],
+            en: [],
+        };
+    db: Map<string, WikiItemData> = new Map();
+    reprintMap: Map<string, string[]> = new Map(); // target -> sources
+
+    constructor() { }
+
+    private getSource(item: MagicVariantEntry): string {
+        return (
+            item.inherits?.source ||
+            item.source ||
+            (item.type ? item.type.split('|').pop() || '' : '')
+        );
+    }
+
+    private getEntries(item: MagicVariantEntry) {
+        if (item.entries && item.entries.length > 0) return item.entries;
+        return item.inherits?.entries || [];
+    }
+
+    private getReprintedAs(item: MagicVariantEntry): string[] {
+        return normalizeReprintedAs(item.reprintedAs || item.inherits?.reprintedAs);
+    }
+
+    getId(item: MagicVariantEntry): string {
+        const name = item.ENG_name ? item.ENG_name.trim() : item.name.trim();
+        const source = this.getSource(item);
+        return `${name}|${source}`;
+    }
+
+    loadData(zh: MagicVariantFile | null, en: MagicVariantFile | null) {
+        this.raw.zh = zh?.magicvariant || [];
+        this.raw.en = en?.magicvariant || [];
+        this.db.clear();
+
+        idMgr.compare(
+            'magicvariant',
+            { en: this.raw.en, zh: this.raw.zh },
+            {
+                getId: item => this.getId(item!),
+                getEnTitle: item => item.name,
+                getZhTitle: item => item.name,
+            }
+        );
+
+        // 第一遍：建立 reprintMap
+        for (const enItem of this.raw.en) {
+            const id = this.getId(enItem);
+            const reprintedAs = this.getReprintedAs(enItem);
+            for (const target of reprintedAs) {
+                if (!this.reprintMap.has(target)) {
+                    this.reprintMap.set(target, []);
+                }
+                this.reprintMap.get(target)!.push(id);
+            }
+        }
+
+        const variantMap = new Map<string, MagicVariantEntry>();
+        for (const enItem of this.raw.en) {
+            variantMap.set(this.getId(enItem), enItem);
+        }
+        const zhMap = new Map<string, MagicVariantEntry>();
+        for (const zhItem of this.raw.zh) {
+            zhMap.set(this.getId(zhItem), zhItem);
+        }
+        const allIds = new Set<string>([
+            ...variantMap.keys(),
+            ...zhMap.keys(),
+        ]);
+        const pairs = [...allIds].map(id => ({
+            en: variantMap.get(id) || null,
+            zh: zhMap.get(id) || null,
+        }));
+        const keySets = classifyI18nKeys(pairs, i18nKeyRules);
+
+        const collectRelatedIds = (startId: string): string[] => {
+            const visited = new Set<string>();
+            const stack = [startId];
+            while (stack.length > 0) {
+                const currentId = stack.pop()!;
+                if (visited.has(currentId)) continue;
+                visited.add(currentId);
+
+                const current = variantMap.get(currentId);
+                if (current) {
+                    for (const nextId of this.getReprintedAs(current)) {
+                        if (!visited.has(nextId)) stack.push(nextId);
+                    }
+                }
+                for (const nextId of this.reprintMap.get(currentId) || []) {
+                    if (!visited.has(nextId)) stack.push(nextId);
+                }
+            }
+            return [...visited];
+        };
+
+        const buildAllSources = (ids: string[]) => {
+            const sources: { source: string; page: number }[] = [];
+            const seen = new Set<string>();
+            const addSource = (source: string, page: number) => {
+                if (!source) return;
+                const key = `${source}|${page}`;
+                if (seen.has(key)) return;
+                seen.add(key);
+                sources.push({ source, page });
+            };
+
+            for (const relatedId of ids) {
+                const relatedItem = variantMap.get(relatedId);
+                if (!relatedItem) {
+                    const fallbackSource = relatedId.split('|').pop();
+                    if (fallbackSource) addSource(fallbackSource, 0);
+                    continue;
+                }
+                const source = this.getSource(relatedItem);
+                addSource(source, relatedItem.inherits?.page || relatedItem.page || 0);
+                for (const extra of parseReprintedAsSources(this.getReprintedAs(relatedItem))) {
+                    addSource(extra.source, extra.page);
+                }
+            }
+            return sources;
+        };
+
+        // 第二遍：生成数据
+        for (const enItem of this.raw.en) {
+            const id = this.getId(enItem);
+            const zhItem = this.raw.zh.find(i => this.getId(i) === id);
+            if (!zhItem) {
+                logger.log('MagicVariantMgr', `${id}: 未找到中文版本的变体物品：${enItem.name} `);
+            }
+
+            const relatedVersions = new Set<string>();
+            this.getReprintedAs(enItem).forEach(t => relatedVersions.add(t));
+            this.reprintMap.get(id)?.forEach(s => relatedVersions.add(s));
+
+            const source = this.getSource(enItem);
+            const allSources = buildAllSources(collectRelatedIds(id));
+            const split = splitRecordByI18n(enItem, zhItem, keySets, {
+                emptyZhValue: '',
+                skipKeys: [...i18nKeyRules.weaponKeys, ...i18nKeyRules.armorKeys],
+            });
+            const weaponGroup = buildGroupedBlock(
+                enItem,
+                zhItem,
+                i18nKeyRules.weaponKeys,
+                keySets.localizedKeys,
+                ''
+            );
+            const armorGroup = buildGroupedBlock(
+                enItem,
+                zhItem,
+                i18nKeyRules.armorKeys,
+                keySets.localizedKeys,
+                ''
+            );
+
+            const common = { ...split.common };
+            if (weaponGroup.common) {
+                common.weapon = weaponGroup.common;
+            }
+            if (armorGroup.common) {
+                common.armor = armorGroup.common;
+            }
+
+            const enOut = { ...split.en };
+            if (weaponGroup.en) {
+                enOut.weapon = weaponGroup.en;
+            }
+            if (armorGroup.en) {
+                enOut.armor = armorGroup.en;
+            }
+            const zhOut = { ...split.zh };
+            if (weaponGroup.zh) {
+                zhOut.weapon = weaponGroup.zh;
+            }
+            if (armorGroup.zh) {
+                zhOut.armor = armorGroup.zh;
+            }
+
+            const enEntries = enOut.entries ?? this.getEntries(enItem) ?? [];
+            if (Array.isArray(enEntries)) {
+                enOut.entries = enEntries;
+                enOut.html = parseContent(enEntries);
+            } else if (enEntries === '') {
+                enOut.entries = enEntries;
+                enOut.html = '';
+            }
+            const zhEntries =
+                zhOut.entries !== undefined
+                    ? zhOut.entries
+                    : zhItem
+                        ? this.getEntries(zhItem)
+                        : '';
+            if (Array.isArray(zhEntries)) {
+                zhOut.entries = zhEntries;
+                zhOut.html = parseContent(zhEntries);
+            } else if (zhEntries === '') {
+                zhOut.entries = zhEntries;
+                zhOut.html = '';
+            }
+            const translator = extractTranslator(
+                common,
+                enOut,
+                zhOut,
+                zhItem as { translator?: string } | undefined,
+                enItem as { translator?: string } | undefined
+            );
+
+            const itemData: WikiItemData = {
+                dataType: 'item',
+                uid: `item_${id}`,
+                id: id,
+                ...common,
+                translator,
+                rarity: enItem.inherits?.rarity || enItem.rarity,
+                isBaseItem: false,
+                displayName: {
+                    zh: (() => {
+                        if (!zhItem) return null;
+                        if (zhItem.name.trim() === enItem.name.trim()) return null;
+                        return zhItem.name;
+                    })(),
+                    en: enItem.name,
+                },
+                mainSource: {
+                    source,
+                    page: enItem.inherits?.page || enItem.page || 0,
+                },
+                allSources,
+                relatedVersions: relatedVersions.size > 0 ? [...relatedVersions] : undefined,
+                zh: Object.keys(zhOut).length > 0 ? zhOut : null,
+                en: enOut,
+            };
+
+            this.db.set(id, itemData);
+        }
+    }
+
+    async generateFiles() {
+        const outputDir = './output/item';
+
+        for (const [id, itemData] of this.db) {
+            const sourceId = itemData.mainSource.source;
+            const sourceDir = path.join(outputDir, sourceId);
+            await fs.mkdir(sourceDir, { recursive: true });
+
+            const baseName = mwUtil.getMwTitle(
+                itemData.displayName.en || itemData.displayName.zh || id
+            );
+            const fileName = `item_1_${sourceId}_1_${baseName}.json`;
+            const filePath = path.join(sourceDir, fileName);
+            await fs.writeFile(filePath, JSON.stringify(itemData, null, 2), 'utf-8');
+        }
+    }
+}
+export const magicVariantMgr = new MagicVariantMgr();
+
 class SpellMgr implements DataMgr<SpellFileEntry> {
     raw: {
         zh: SpellFileEntry[];
         en: SpellFileEntry[];
     } = {
-        zh: [],
-        en: [],
-    };
+            zh: [],
+            en: [],
+        };
     db: Map<string, WikiSpellData> = new Map();
-    constructor() {}
+    spellSources: Record<string, Record<string, { class?: SpellClassEntry[] }>> = {};
+    reprintMap: Map<string, string[]> = new Map(); // target -> sources that reprint to it
+    fluff: { zh: Map<string, SpellFluffEntry>; en: Map<string, SpellFluffEntry> } = {
+        zh: new Map(),
+        en: new Map(),
+    };
+
+    constructor() { }
+    async loadSources(filePath: string) {
+        try {
+            const data = await fs.readFile(filePath, 'utf-8');
+            this.spellSources = JSON.parse(data);
+        } catch {
+            this.spellSources = {};
+        }
+    }
+    getClasses(source: string, name: string): SpellClassEntry[] | undefined {
+        return this.spellSources[source]?.[name]?.class;
+    }
+    loadFluff(zh: SpellFluffFile | null, en: SpellFluffFile | null) {
+        for (const item of en?.spellFluff || []) {
+            const name = item.ENG_name ? item.ENG_name.trim() : item.name.trim();
+            const id = `${name}|${item.source}`;
+            this.fluff.en.set(id, item);
+        }
+        for (const item of zh?.spellFluff || []) {
+            const name = item.ENG_name ? item.ENG_name.trim() : item.name.trim();
+            const id = `${name}|${item.source}`;
+            this.fluff.zh.set(id, item);
+        }
+    }
     getId(spell: SpellFileEntry): string {
         if (spell.ENG_name) {
             return `${spell.ENG_name.trim()}|${spell.source}`;
@@ -976,14 +1782,145 @@ class SpellMgr implements DataMgr<SpellFileEntry> {
             }
         );
 
+        // 第一遍：建立 reprintMap
+        for (const enSpell of this.raw.en) {
+            const id = this.getId(enSpell);
+            const reprintedAs = normalizeReprintedAs(enSpell.reprintedAs);
+            for (const target of reprintedAs) {
+                if (!this.reprintMap.has(target)) {
+                    this.reprintMap.set(target, []);
+                }
+                this.reprintMap.get(target)!.push(id);
+            }
+        }
+
+        const spellMap = new Map<string, SpellFileEntry>();
+        for (const enSpell of this.raw.en) {
+            spellMap.set(this.getId(enSpell), enSpell);
+        }
+        const zhMap = new Map<string, SpellFileEntry>();
+        for (const zhSpell of this.raw.zh) {
+            zhMap.set(this.getId(zhSpell), zhSpell);
+        }
+        const allIds = new Set<string>([
+            ...spellMap.keys(),
+            ...zhMap.keys(),
+        ]);
+        const pairs = [...allIds].map(id => ({
+            en: spellMap.get(id) || null,
+            zh: zhMap.get(id) || null,
+        }));
+        const keySets = classifyI18nKeys(pairs, i18nKeyRules);
+
+        const collectRelatedIds = (startId: string): string[] => {
+            const visited = new Set<string>();
+            const stack = [startId];
+            while (stack.length > 0) {
+                const currentId = stack.pop()!;
+                if (visited.has(currentId)) continue;
+                visited.add(currentId);
+
+                const current = spellMap.get(currentId);
+                if (current) {
+                    for (const nextId of normalizeReprintedAs(current.reprintedAs)) {
+                        if (!visited.has(nextId)) stack.push(nextId);
+                    }
+                }
+                for (const nextId of this.reprintMap.get(currentId) || []) {
+                    if (!visited.has(nextId)) stack.push(nextId);
+                }
+            }
+            return [...visited];
+        };
+
+        const buildAllSources = (ids: string[]) => {
+            const sources: { source: string; page: number }[] = [];
+            const seen = new Set<string>();
+            const addSource = (source: string, page: number) => {
+                if (!source) return;
+                const key = `${source}|${page}`;
+                if (seen.has(key)) return;
+                seen.add(key);
+                sources.push({ source, page });
+            };
+
+            for (const relatedId of ids) {
+                const relatedSpell = spellMap.get(relatedId);
+                if (!relatedSpell) {
+                    const fallbackSource = relatedId.split('|').pop();
+                    if (fallbackSource) addSource(fallbackSource, 0);
+                    continue;
+                }
+                addSource(relatedSpell.source, relatedSpell.page || 0);
+                for (const extra of relatedSpell.otherSources || []) {
+                    addSource(extra.source, extra.page || 0);
+                }
+                for (const extra of parseReprintedAsSources(relatedSpell.reprintedAs)) {
+                    addSource(extra.source, extra.page);
+                }
+            }
+            return sources;
+        };
+
+        // 第二遍：生成数据
         for (const enSpell of this.raw.en) {
             const id = this.getId(enSpell);
             const zhSpell = this.raw.zh.find(s => this.getId(s) === id);
+            const fluffEn = this.fluff.en.get(id);
+            const fluffZh = this.fluff.zh.get(id);
+            const toFluffContent = (
+                item?: SpellFluffEntry
+            ): SpellFluffContent | undefined => {
+                if (!item) return undefined;
+                const { entries, images } = item;
+                if (!entries && !images) return undefined;
+                return { entries, images };
+            };
+
+            // 收集所有相关版本
+            const relatedVersions = new Set<string>();
+            // 添加 reprintedAs 目标（当前条目指向的新版本）
+            normalizeReprintedAs(enSpell.reprintedAs).forEach(t => relatedVersions.add(t));
+            // 添加指向当前条目的其他条目（其他条目的旧版本）
+            this.reprintMap.get(id)?.forEach(s => relatedVersions.add(s));
+
+            const relatedIds = collectRelatedIds(id);
+            const split = splitRecordByI18n(enSpell, zhSpell, keySets, {
+                emptyZhValue: '',
+            });
+            const common = { ...split.common };
+            const enOut = { ...split.en };
+            const zhOut = { ...split.zh };
+
+            const enEntries = enOut.entries ?? enSpell.entries ?? [];
+            if (Array.isArray(enEntries)) {
+                enOut.entries = enEntries;
+                enOut.html = parseContent(enEntries);
+            } else if (enEntries === '') {
+                enOut.entries = enEntries;
+                enOut.html = '';
+            }
+            const zhEntries =
+                zhOut.entries !== undefined
+                    ? zhOut.entries
+                    : zhSpell
+                        ? zhSpell.entries
+                        : '';
+            if (Array.isArray(zhEntries)) {
+                zhOut.entries = zhEntries;
+                zhOut.html = parseContent(zhEntries);
+            } else if (zhEntries === '') {
+                zhOut.entries = zhEntries;
+                zhOut.html = '';
+            }
+            const translator = extractTranslator(common, enOut, zhOut, zhSpell, enSpell);
 
             const spellData: WikiSpellData = {
                 dataType: 'spell',
                 uid: `spell_${id}`,
                 id: id,
+                ...common,
+                translator,
                 displayName: {
                     zh: zhSpell ? zhSpell.name : null,
                     en: enSpell.name,
@@ -992,36 +1929,10 @@ class SpellMgr implements DataMgr<SpellFileEntry> {
                     source: enSpell.source,
                     page: enSpell.page || 0,
                 },
-                allSources: [
-                    {
-                        source: enSpell.source,
-                        page: enSpell.page || 0,
-                    },
-                ],
-                en: {
-                    name: enSpell.name,
-                    alias: enSpell.alias || [],
-                    components: enSpell.components,
-                    duration: enSpell.duration,
-                    range: enSpell.range,
-                    time: enSpell.time,
-                    entries: enSpell.entries,
-                    entriesHigherLevel: enSpell.entriesHigherLevel,
-                    scalingLevelDice: enSpell.scalingLevelDice,
-                },
-                zh: zhSpell
-                    ? {
-                          name: zhSpell.name,
-                          alias: zhSpell.alias || [],
-                          components: zhSpell.components,
-                          duration: zhSpell.duration,
-                          range: zhSpell.range,
-                          time: zhSpell.time,
-                          entries: zhSpell.entries,
-                          entriesHigherLevel: zhSpell.entriesHigherLevel,
-                          scalingLevelDice: zhSpell.scalingLevelDice,
-                      }
-                    : null,
+                allSources: buildAllSources(relatedIds),
+                relatedVersions: relatedVersions.size > 0 ? [...relatedVersions] : undefined,
+                en: enOut,
+                zh: Object.keys(zhOut).length > 0 ? zhOut : null,
                 level: enSpell.level,
                 school: enSpell.school,
                 spellAttack: enSpell.spellAttack || [],
@@ -1034,16 +1945,35 @@ class SpellMgr implements DataMgr<SpellFileEntry> {
                 conditionImmune: enSpell.conditionImmune || [],
                 savingThrow: enSpell.savingThrow || [],
                 affectsCreatureType: enSpell.affectsCreatureType || [],
+                ritual: enSpell.meta?.ritual || false,
+                classes: this.getClasses(enSpell.source, enSpell.name),
+                full: (() => {
+                    const fullEn = toFluffContent(fluffEn);
+                    const fullZh = toFluffContent(fluffZh);
+                    if (!fullEn && !fullZh) return undefined;
+                    return {
+                        en: fullEn,
+                        zh: fullZh,
+                    };
+                })(),
             };
             this.db.set(id, spellData);
         }
     }
+
     async generateFiles() {
         const outputDir = './output/spell';
-        await fs.mkdir(outputDir, { recursive: true });
 
         for (const [id, spellData] of this.db) {
-            const filePath = path.join(outputDir, `${escapeId(id)}.json`);
+            const sourceId = spellData.mainSource.source;
+            const sourceDir = path.join(outputDir, sourceId);
+            await fs.mkdir(sourceDir, { recursive: true });
+
+            const baseName = mwUtil.getMwTitle(
+                spellData.displayName.en || spellData.displayName.zh || id
+            );
+            const fileName = `Spell_1_${sourceId}_1_${baseName}.json`;
+            const filePath = path.join(sourceDir, fileName);
             await fs.writeFile(filePath, JSON.stringify(spellData, null, 2), 'utf-8');
         }
     }
